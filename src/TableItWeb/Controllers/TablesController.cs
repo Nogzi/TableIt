@@ -40,6 +40,8 @@ public class TablesController : ControllerBase
             return DeferredErrors() is { IsValid: false } bad
                 ? ValidationProblem(bad)
                 : BadRequest("Body must be a list of tables.");
+        if (tables.Any(t => t is null))
+            return BadRequest("The table list must not contain null.");
         if (tables.GroupBy(t => t.Number).Any(g => g.Count() > 1))
             return BadRequest("Table numbers must be unique.");
         if (tables.Any(t => t.Seats < 1))

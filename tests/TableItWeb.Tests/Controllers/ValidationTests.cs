@@ -2,6 +2,9 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.ComponentModel.DataAnnotations;
+using System.Reflection;
+using System.Text.RegularExpressions;
 using TableItShared.Models;
 using TableItWeb.Controllers;
 using TableItWeb.Tests.Infrastructure;
@@ -121,6 +124,20 @@ public sealed class ValidationTests : IDisposable
         Assert.Equal("Renamed", item.GetProperty("name").GetString());
     }
 
+    [Theory]
+    [InlineData("fName", nameof(MenuItem.Name))]
+    [InlineData("fCategory", nameof(MenuItem.Category))]
+    [InlineData("fDescription", nameof(MenuItem.Description))]
+    public async Task MenuForm_InputLimit_MatchesTheServerLimit(string inputId, string property)
+    {
+        var html = await _client.GetStringAsync("/Kitchen/Menu");
+        var serverLimit = typeof(MenuItem).GetProperty(property)!.GetCustomAttribute<MaxLengthAttribute>()!.Length;
+
+        var input = Regex.Match(html, $"<(input|textarea)[^>]*id=\"{inputId}\"[^>]*>").Value;
+
+        Assert.Contains($"maxlength=\"{serverLimit}\"", input);
+    }
+
     // ---- Orders ----
 
     private async Task<(int TableId, int MenuItemId)> FirstTableAndItem() =>
@@ -188,6 +205,20 @@ public sealed class ValidationTests : IDisposable
         Assert.Equal(HttpStatusCode.Created, ok.StatusCode);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateOrder_NullLine_Returns400AndPlacesNothing(bool alongsideValidLine)
+    {
+        var (t, m) = await FirstTableAndItem();
+        var lines = alongsideValidLine ? $"[{Line(m)},null]" : "[null]";
+
+        var response = await _client.PostAsync("/api/orders", Json(OrderJson(t, lines)));
+
+        await AssertBadRequestWithField(response, "null");
+        Assert.Equal(0, (await Get("/api/orders")).GetArrayLength());
+    }
+
     // ---- Tables ----
 
     private static string TableJson(int id = 0, int number = 50, int seats = 4, double x = 100, double y = 100,
@@ -244,6 +275,20 @@ public sealed class ValidationTests : IDisposable
         };
         var response = await _client.PutAsync("/api/tables", Json(await ExistingLayoutPlus(table)));
         await AssertBadRequestWithField(response, field);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveLayout_NullTable_Returns400AndKeepsTheLayout(bool alongsideExistingTables)
+    {
+        var before = (await Get("/api/tables")).GetRawText();
+        var body = alongsideExistingTables ? await ExistingLayoutPlus("null") : "[null]";
+
+        var response = await _client.PutAsync("/api/tables", Json(body));
+
+        await AssertBadRequestWithField(response, "null");
+        Assert.Equal(before, (await Get("/api/tables")).GetRawText());
     }
 
     [Fact]

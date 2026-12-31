@@ -1,6 +1,12 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using TableItShared.Models;
 using TableItWeb.Controllers;
+using TableItWeb.Data;
+using TableItWeb.Hubs;
 using TableItWeb.Tests.Infrastructure;
 
 namespace TableItWeb.Tests.Controllers;
@@ -165,5 +171,156 @@ public class OrderStatusTests : IDisposable
         Assert.Empty(_hub.Sent);
         using var ctx = _db.NewContext();
         Assert.Equal(updatedAt, ctx.Orders.Single().UpdatedAt);
+    }
+
+    // ---- Simultaneous changes ----
+    // TestDb shares one in-memory connection, which cannot hold two competing writers. These tests use a database
+    // file with one connection per request, as in production.
+
+    [Theory]
+    [InlineData(OrderStatus.New, OrderStatus.Cancelled, OrderStatus.InProgress)]
+    [InlineData(OrderStatus.Ready, OrderStatus.Served, OrderStatus.Cancelled)]
+    public async Task UpdateStatus_SimultaneousOutdatedChange_Gets409AndKeepsTheNewerStatus(
+        OrderStatus from, OrderStatus first, OrderStatus outdated)
+    {
+        using var db = new FileDb();
+        var id = db.AddOrder(from);
+
+        var (firstResult, secondResult, firstHub, secondHub) = await RunOverlapping(db, id, first, outdated);
+
+        Assert.Equal(first, firstResult.ValueOrFail().Status);
+        var conflict = Assert.IsType<ConflictObjectResult>(secondResult.Result);
+        Assert.Contains(first.ToString(), (string)conflict.Value!);
+        using var ctx = db.NewContext();
+        Assert.Equal(first, ctx.Orders.Single().Status);
+        Assert.Single(firstHub.Sent);
+        Assert.Empty(secondHub.Sent);
+    }
+
+    [Fact]
+    public async Task UpdateStatus_SimultaneousSameChange_IsAppliedAndBroadcastOnce()
+    {
+        using var db = new FileDb();
+        var id = db.AddOrder(OrderStatus.New);
+
+        var (firstResult, secondResult, firstHub, secondHub) =
+            await RunOverlapping(db, id, OrderStatus.InProgress, OrderStatus.InProgress);
+
+        Assert.Equal(OrderStatus.InProgress, firstResult.ValueOrFail().Status);
+        Assert.Equal(OrderStatus.InProgress, secondResult.ValueOrFail().Status);
+        Assert.Single(firstHub.Sent);
+        Assert.Empty(secondHub.Sent);
+    }
+
+    [Fact]
+    public async Task UpdateStatus_Broadcasts_OnlyAfterTheChangeIsCommitted()
+    {
+        using var db = new FileDb();
+        var id = db.AddOrder(OrderStatus.New);
+        OrderStatus? visibleToOthers = null;
+        var hub = new ProbeHubContext(() =>
+        {
+            using var other = db.NewContext();
+            visibleToOthers = other.Orders.Single().Status;
+        });
+        using var context = db.NewContext();
+
+        await new OrderController(context, hub).UpdateStatus(id, new UpdateOrderStatusRequest(OrderStatus.InProgress));
+
+        Assert.Equal(OrderStatus.InProgress, visibleToOthers);
+    }
+
+    /// <summary>
+    /// Sends the second request after the first has read the order and before it has written it.
+    /// </summary>
+    private static async Task<(ActionResult<Order> First, ActionResult<Order> Second, FakeHubContext FirstHub,
+        FakeHubContext SecondHub)> RunOverlapping(FileDb db, int id, OrderStatus first, OrderStatus second)
+    {
+        var firstHub = new FakeHubContext();
+        var secondHub = new FakeHubContext();
+        using var secondContext = db.NewContext();
+        Task<ActionResult<Order>>? secondRequest = null;
+        var pause = new BeforeSave(async () =>
+        {
+            secondRequest = Task.Run(() => new OrderController(secondContext, secondHub)
+                .UpdateStatus(id, new UpdateOrderStatusRequest(second)));
+            // Long enough for the second request to finish if nothing holds it back.
+            await Task.WhenAny(secondRequest, Task.Delay(TimeSpan.FromSeconds(2)));
+        });
+        using var firstContext = db.NewContext(pause);
+
+        var firstResult = await new OrderController(firstContext, firstHub)
+            .UpdateStatus(id, new UpdateOrderStatusRequest(first));
+
+        Assert.NotNull(secondRequest);
+        return (firstResult, await secondRequest, firstHub, secondHub);
+    }
+
+    private sealed class FileDb : IDisposable
+    {
+        private readonly string _path = Path.Combine(Path.GetTempPath(), $"tableit-race-{Guid.NewGuid():N}.db");
+
+        public FileDb()
+        {
+            using var context = NewContext();
+            context.Database.EnsureCreated();
+            context.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL;");
+        }
+
+        public TableItDbContext NewContext(params IInterceptor[] interceptors) =>
+            new(new DbContextOptionsBuilder<TableItDbContext>()
+                .UseSqlite($"Data Source={_path};Default Timeout=10")
+                .AddInterceptors(interceptors)
+                .Options);
+
+        public int AddOrder(OrderStatus status)
+        {
+            using var context = NewContext();
+            var now = DateTime.UtcNow;
+            var order = new Order { TableId = 1, TableNumber = 1, CreatedAt = now, UpdatedAt = now, Status = status };
+            context.Orders.Add(order);
+            context.SaveChanges();
+            return order.Id;
+        }
+
+        public void Dispose()
+        {
+            SqliteConnection.ClearAllPools();
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+                File.Delete(_path + suffix);
+        }
+    }
+
+    private sealed class BeforeSave(Func<Task> action) : SaveChangesInterceptor
+    {
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            await action();
+            return result;
+        }
+    }
+
+    /// <summary>Runs a check at the moment of each broadcast to all clients.</summary>
+    private sealed class ProbeHubContext(Action onSend) : IHubContext<RestaurantHub>, IHubClients, IClientProxy
+    {
+        public IHubClients Clients => this;
+        public IGroupManager Groups => throw new NotSupportedException();
+        public IClientProxy All => this;
+
+        public Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default)
+        {
+            onSend();
+            return Task.CompletedTask;
+        }
+
+        IClientProxy IHubClients<IClientProxy>.AllExcept(IReadOnlyList<string> excluded) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.Client(string connectionId) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.Clients(IReadOnlyList<string> connectionIds) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.Group(string groupName) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.GroupExcept(string groupName, IReadOnlyList<string> excluded) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.Groups(IReadOnlyList<string> groupNames) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.User(string userId) => throw new NotSupportedException();
+        IClientProxy IHubClients<IClientProxy>.Users(IReadOnlyList<string> userIds) => throw new NotSupportedException();
     }
 }

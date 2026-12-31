@@ -73,6 +73,8 @@ public class OrderController : ControllerBase
             return BadRequest("Table does not exist.");
         if (request.Lines is null || request.Lines.Count == 0)
             return BadRequest("Order must contain at least one line.");
+        if (request.Lines.Any(l => l is null))
+            return BadRequest("Order lines must not contain null.");
         if (request.Lines.Any(l => l.Quantity < 1))
             return BadRequest("Quantity must be at least 1.");
 
@@ -128,6 +130,10 @@ public class OrderController : ControllerBase
     [HttpPatch("{id:int}/status")]
     public async Task<ActionResult<Order>> UpdateStatus(int id, [FromBody] UpdateOrderStatusRequest request)
     {
+        // The transaction is opened before the status is read: SQLite then takes the write lock up front
+        // (BEGIN IMMEDIATE), so a simultaneous change waits here and is checked against the status we commit.
+        await using var transaction = await _db.Database.BeginTransactionAsync();
+
         var order = await _db.Orders.Include(o => o.Lines).FirstOrDefaultAsync(o => o.Id == id);
         if (order is null)
             return NotFound();
@@ -140,6 +146,7 @@ public class OrderController : ControllerBase
         order.Status = request.Status;
         order.UpdatedAt = DateTime.UtcNow;
         await _db.SaveChangesAsync();
+        await transaction.CommitAsync();
         await _hub.Clients.All.SendAsync("OrderUpdated", order);
 
         return order;

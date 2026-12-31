@@ -45,12 +45,12 @@
                 <div id="formError" class="alert alert-danger d-none" role="alert"></div>
                 <div class="mb-3">
                     <label for="fName" class="form-label">Name</label>
-                    <input type="text" id="fName" class="form-control" required maxlength="200">
+                    <input type="text" id="fName" class="form-control" required maxlength="100">
                     <div class="invalid-feedback">Name is required.</div>
                 </div>
                 <div class="mb-3">
                     <label for="fCategory" class="form-label">Category</label>
-                    <input type="text" id="fCategory" class="form-control" list="categoryList" maxlength="100" autocomplete="off">
+                    <input type="text" id="fCategory" class="form-control" list="categoryList" maxlength="50" autocomplete="off">
                     <datalist id="categoryList"></datalist>
                 </div>
                 <div class="mb-3">
@@ -60,7 +60,7 @@
                 </div>
                 <div class="mb-3">
                     <label for="fDescription" class="form-label">Description</label>
-                    <textarea id="fDescription" class="form-control" rows="3"></textarea>
+                    <textarea id="fDescription" class="form-control" rows="3" maxlength="500"></textarea>
                 </div>
                 <div class="form-check form-switch">
                     <input class="form-check-input" type="checkbox" role="switch" id="fAvailable" checked>
