@@ -46,7 +46,7 @@ Add, edit and delete menu items. The availability switch hides an item from the 
 ## Architecture
 
 ```
- Phone (Staff)                 TableItWeb (ASP.NET Core 8)                 PC / iPad (Kitchen)
+ Phone (Staff)                 TableItWeb (ASP.NET Core 10)                PC / iPad (Kitchen)
 ┌──────────────┐  REST  ┌──────────────────────────────────┐  REST  ┌─────────────────────────┐
 │ /Staff       │───────►│ API controllers                  │◄───────│ /Kitchen  (orders)      │
 │              │        │   api/orders  api/tables api/menu│        │ /Kitchen/Planner        │
@@ -58,7 +58,7 @@ Add, edit and delete menu items. The availability switch hides an item from the 
 - **Clients are web pages served by the backend.** Any device with a browser can use them, so there is nothing to install. The server listens on all network interfaces, so phones on the restaurant's Wi-Fi can connect.
 - **Changes go through REST.** Clients create and update data with HTTP calls (place an order, change its status, save the floor plan, edit the menu). The server is the single source of truth.
 - **Live updates go through SignalR.** After every change, the server pushes an event to all connected screens: `OrderCreated`, `OrderUpdated`, `TablesChanged` or `MenuChanged`. This is how the kitchen sees new orders instantly, and how staff see when an order is ready.
-- **Storage is SQLite via Entity Framework Core.** The database file is created and seeded with sample tables and menu items on first run.
+- **Storage is SQLite via Entity Framework Core.** The database file is created on first run. Sample tables and menu items are only added when `Seed:DemoData` is `true`, which is the case in Development.
 
 ### Order lifecycle
 
@@ -94,7 +94,7 @@ Add, edit and delete menu items. The availability switch hides an item from the 
 
 ## Running it
 
-Requires the .NET 8 SDK.
+Requires the .NET 10 SDK.
 
 ```bash
 dotnet run --project src/TableItWeb --launch-profile http
@@ -102,7 +102,16 @@ dotnet run --project src/TableItWeb --launch-profile http
 
 Then open `http://localhost:5269`. From a phone on the same network, use `http://<your-computer's-IP>:5269/Staff`.
 
-The SQLite database (`tableit.db`) is created automatically. Delete it to reset the data or after changing the models; there are no migrations yet.
+The SQLite database (`tableit.db`) is created automatically, and any pending EF Core migrations run on startup, so existing data is kept across upgrades. Sample tables and menu items are only added when `Seed:DemoData` is `true` (set for Development, which the command above uses).
+
+After changing the models, add a migration:
+
+```bash
+dotnet tool restore
+dotnet ef migrations add <Name> --project src/TableItWeb
+```
+
+Delete `tableit.db` only to reset your Development data.
 
 ## Running the tests
 
