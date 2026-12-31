@@ -28,7 +28,7 @@
         return h(8) + '-' + h(4) + '-4' + h(3) + '-' + '89ab'[Math.floor(Math.random() * 4)] + h(3) + '-' + h(12);
     }
 
-    function newDraft(tableId) { return { tableId: tableId, lines: [], note: '', clientRequestId: newRequestId(), sending: false }; }
+    function newDraft(tableId) { return { tableId: tableId, lines: [], note: '', clientRequestId: newRequestId(), sending: false, removed: [], placed: null }; }
 
     // ---------- helpers ----------
     function toast(msg, kind, ms) {
@@ -50,12 +50,11 @@
     // Removes unavailable items from the draft. A draft that is being sent is locked.
     function pruneDraft() {
         if (draft.sending) return false;
-        const before = draft.lines.length;
-        const untouched = draft.failedAs === JSON.stringify(orderBody(draft));
-        draft.lines = draft.lines.filter(function (l) { const m = menuById(l.menuItemId); return m && m.isAvailable; });
-        // Removing items by ourselves is not an edit by the waiter.
-        if (untouched) draft.failedAs = JSON.stringify(orderBody(draft));
-        return draft.lines.length < before;
+        const gone = draft.lines.filter(function (l) { const m = menuById(l.menuItemId); return !m || !m.isAvailable; });
+        draft.lines = draft.lines.filter(function (l) { return gone.indexOf(l) < 0; });
+        // Remembered because an earlier attempt may have sent them, and removing them was not the waiter's edit.
+        draft.removed = draft.removed.concat(gone);
+        return gone.length > 0;
     }
     function orderBody(d) {
         return {
@@ -80,24 +79,49 @@
         sheetOpen = true;
         if (pruneDraft()) toast(REMOVED_MSG, 'warning', 4000);
     }
-    function placedText(d) { return 'Order for ' + tableLabel(d.tableId) + ' was sent, without your later changes'; }
+    function placedText(d) {
+        return 'Only the first version of the order for ' + tableLabel(d.tableId) + ' is with the kitchen. ' +
+            'Send extra items as a new order and pass other changes on in person.';
+    }
+    function tally(lines) {
+        const t = new Map();
+        lines.forEach(function (l) {
+            const k = l.menuItemId + '|' + (l.note || '').trim();
+            t.set(k, (t.get(k) || 0) + l.quantity);
+        });
+        return t;
+    }
+    // True when the stored order holds everything in the draft and nothing more, except items the app removed from it.
+    function sameContent(d, o) {
+        const stored = tally(o.lines), wanted = tally(d.lines), removed = tally(d.removed);
+        return d.note.trim() === (o.note || '').trim() &&
+            Array.from(stored.keys()).concat(Array.from(wanted.keys())).every(function (k) {
+                const has = stored.get(k) || 0, want = wanted.get(k) || 0;
+                return has >= want && has <= want + (removed.get(k) || 0);
+            });
+    }
+    // The server holds order `o` for draft `d`: drop the draft only if the order says what the draft says.
+    // `answered` is true when a send has just ended, which the waiter must always hear about.
+    function settle(d, o, answered) {
+        const known = d.placed;
+        d.placed = o;
+        if (!sameContent(d, o)) {
+            if (answered || !known) toast(placedText(d), 'warning', 8000);
+            return;
+        }
+        toast(d === draft ? 'Order sent' : 'Order for ' + tableLabel(d.tableId) + ' sent', 'success');
+        if (d !== draft) { unsent.splice(unsent.indexOf(d), 1); return; }
+        draft = newDraft(null);
+        if (route().name === 'builder') go('table/' + d.tableId);
+    }
     // A send that seemed to fail may have reached the server: the order then turns up with the draft's request ID.
     function settlePlaced(o) {
         const id = o.clientRequestId;
         if (!id) return;
         const d = draft.clientRequestId === id ? draft : unsent.find(function (x) { return x.clientRequestId === id; });
-        if (!d || !d.failedAs || d.sending || d.placed) return;
-        if (JSON.stringify(orderBody(d)) !== d.failedAs) {
-            d.placed = true; // keep the draft: it holds changes the kitchen does not have
-            toast(placedText(d), 'warning', 8000);
-        } else {
-            toast('Order for ' + tableLabel(d.tableId) + ' was sent', 'success', 5000);
-            if (d !== draft) unsent.splice(unsent.indexOf(d), 1);
-            else {
-                draft = newDraft(null);
-                if (route().name === 'builder') go('table/' + d.tableId);
-            }
-        }
+        // A draft being sent is settled by its response. One being typed in is settled when the typing ends.
+        if (!d || d.sending || (d === draft && isTypingNote())) return;
+        settle(d, o, false);
         refresh();
     }
     const REMOVED_MSG = 'Menu updated: unavailable items were removed from your draft';
@@ -153,8 +177,7 @@
         const warning = function (text, buttons) {
             return '<div class="alert alert-warning d-flex align-items-center gap-2 my-2"><span class="flex-grow-1">' + esc(text) + '</span>' + buttons + '</div>';
         };
-        const current = draft.placed && route().name === 'builder' ? warning(placedText(draft), '') : '';
-        return current + unsent.map(function (d) {
+        return unsent.map(function (d) {
             const req = ' data-req="' + esc(d.clientRequestId) + '"';
             return warning(d.placed ? placedText(d) : 'Order for ' + tableLabel(d.tableId) + ' was not sent',
                 '<button class="btn btn-warning" data-act="open-unsent"' + req + '>Open</button>' +
@@ -291,11 +314,12 @@
             html += '<label class="form-label fw-semibold mt-2 mb-1" for="st-order-note">Order note (for the kitchen)</label>' +
                 '<textarea class="form-control" rows="2" maxlength="500" placeholder="Order note (optional)" id="st-order-note"' + locked + '>' + esc(draft.note) + '</textarea></div>';
         }
+        if (draft.placed) html += '<div class="alert alert-warning py-2 mb-2">' + esc(placedText(draft)) + '</div>';
         html += '<div class="st-bar-in"><button class="btn btn-outline-primary st-toggle" data-act="toggle-sheet" aria-expanded="' + sheetOpen + '">' +
             (sheetOpen ? 'Hide order &#9662;' : 'Review order (' + count + ') &#9652;') + '</button>' +
             '<div class="sum"><strong>' + esc(T.formatPrice(draftTotal())) + '</strong>' +
             '<div class="st-notes-ind" id="st-notes-ind">' + noteIndHtml() + '</div></div>' +
-            '<button class="btn btn-success" data-act="send"' + (count === 0 || draft.sending ? ' disabled' : '') + '>' +
+            '<button class="btn btn-success" data-act="send"' + (count === 0 || draft.sending || draft.placed ? ' disabled' : '') + '>' +
             (draft.sending ? '<span class="spinner-border spinner-border-sm me-1"></span>Sending' : 'Send') + '</button></div></div>';
         root.innerHTML = html;
         const nb = root.querySelector('.st-sheet-body');
@@ -309,6 +333,8 @@
     function addToDraft(menuItemId) {
         if (draft.sending) return;
         const l = draft.lines.find(function (x) { return x.menuItemId === menuItemId && !x.note; });
+        // Adding the item again is the waiter's own decision about it.
+        draft.removed = draft.removed.filter(function (x) { return x.menuItemId !== menuItemId; });
         if (l) l.quantity++; else draft.lines.push({ key: ++lineSeq, menuItemId: menuItemId, quantity: 1, note: '', noteOpen: false });
         flashId = menuItemId;
         renderKeepScroll();
@@ -328,44 +354,26 @@
 
     async function send() {
         const sent = draft;
-        if (sent.sending || !sent.lines.length) return;
+        // A placed draft keeps its request ID: sending it again would only return the first version.
+        if (sent.sending || sent.placed || !sent.lines.length) return;
         sent.sending = true; render();
-        const body = orderBody(sent);
-        // If the waiter has left or started another order, `draft` is no longer `sent` and must be left alone.
-        try {
-            const o = await T.api.post('/api/orders', body);
-            sent.sending = false;
-            sent.failedAs = null;
-            sent.placed = false;
-            if (o) receiveOrder(o);
-            if (draft === sent) {
-                draft = newDraft(null);
-                toast('Order sent', 'success');
-                go('table/' + sent.tableId);
-                render();
-            } else {
-                toast('Order for ' + tableLabel(sent.tableId) + ' sent', 'success');
-                refresh();
-            }
-        } catch (e) {
-            sent.sending = false;
-            sent.failedAs = JSON.stringify(body);
-            const reason = e.message || 'Could not send order';
-            // The live event can arrive before the request fails.
-            const placed = Array.from(orders.values()).find(function (o) { return o.clientRequestId === sent.clientRequestId; });
-            if (placed) {
-                if (draft !== sent) unsent.push(sent);
-                settlePlaced(placed);
-            } else if (draft === sent) {
-                toast(reason, 'danger', 5000);
-                if (pruneDraft()) toast(REMOVED_MSG, 'warning', 4000);
-                render();
-            } else {
-                unsent.push(sent);
-                toast('Order for ' + tableLabel(sent.tableId) + ' was not sent: ' + reason, 'danger', 5000);
-                refresh();
-            }
+        let response = null, reason = 'Could not send order';
+        try { response = await T.api.post('/api/orders', orderBody(sent)); }
+        catch (e) { reason = e.message || reason; }
+        // Everything below runs however the request ended. Still `sending` here, so receiveOrder leaves the draft alone.
+        if (response) receiveOrder(response);
+        sent.sending = false;
+        // The order may be stored although the request failed, and its live event can arrive before the failure.
+        const stored = response || Array.from(orders.values()).find(function (o) { return o.clientRequestId === sent.clientRequestId; });
+        // If the waiter has moved on, `draft` is no longer `sent` and must be left alone.
+        const stayed = draft === sent;
+        if (!stayed) unsent.push(sent);
+        if (stored) settle(sent, stored, true);
+        else {
+            toast(stayed ? reason : 'Order for ' + tableLabel(sent.tableId) + ' was not sent: ' + reason, 'danger', 5000);
+            if (stayed && pruneDraft()) toast(REMOVED_MSG, 'warning', 4000);
         }
+        if (draft === sent) render(); else refresh();
     }
 
     function findUnsent(requestId) { return unsent.find(function (d) { return d.clientRequestId === requestId; }); }
@@ -454,7 +462,10 @@
 
     root.addEventListener('focusout', function () {
         // Delayed, so a re-render held back while typing does not swallow the tap that ended the typing.
-        setTimeout(function () { if (renderPending) refresh(); }, 250);
+        setTimeout(function () {
+            orders.forEach(settlePlaced);
+            if (renderPending) refresh();
+        }, 250);
     });
 
     root.addEventListener('keydown', function (ev) {
