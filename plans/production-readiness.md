@@ -198,7 +198,7 @@ After a wave is merged, run the full build and test suite on `main` before start
 - Delivered: `.github/workflows/ci.yml` builds and tests on pushes and PRs to main.
 
 ### T21: Upgrade to .NET 10 and correct the README's database advice (must-have)
-- [ ] Not done
+- [x] Done
 - Agent: implementer
 - Depends on: none
 - Files:
