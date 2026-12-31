@@ -51,8 +51,54 @@
     function pruneDraft() {
         if (draft.sending) return false;
         const before = draft.lines.length;
+        const untouched = draft.failedAs === JSON.stringify(orderBody(draft));
         draft.lines = draft.lines.filter(function (l) { const m = menuById(l.menuItemId); return m && m.isAvailable; });
+        // Removing items by ourselves is not an edit by the waiter.
+        if (untouched) draft.failedAs = JSON.stringify(orderBody(draft));
         return draft.lines.length < before;
+    }
+    function orderBody(d) {
+        return {
+            tableId: d.tableId,
+            note: d.note.trim() || null,
+            clientRequestId: d.clientRequestId,
+            lines: d.lines.map(function (l) { return { menuItemId: l.menuItemId, quantity: l.quantity, note: (l.note || '').trim() || null }; })
+        };
+    }
+    // The only two ways a draft leaves the screen unsent without the waiter being asked: into the banner, or nowhere if empty.
+    function setAside() {
+        if (!draft.sending && (draft.lines.length || draft.note.trim())) unsent.push(draft);
+    }
+    // Shows the builder for another table (Back, Forward or an edited address), without losing either draft.
+    function switchDraft(tableId) {
+        if (draft.tableId === tableId) return;
+        setAside();
+        let i = unsent.length - 1;
+        while (i >= 0 && unsent[i].tableId !== tableId) i--;
+        if (i < 0) { draft = newDraft(tableId); return; }
+        draft = unsent.splice(i, 1)[0];
+        sheetOpen = true;
+        if (pruneDraft()) toast(REMOVED_MSG, 'warning', 4000);
+    }
+    function placedText(d) { return 'Order for ' + tableLabel(d.tableId) + ' was sent, without your later changes'; }
+    // A send that seemed to fail may have reached the server: the order then turns up with the draft's request ID.
+    function settlePlaced(o) {
+        const id = o.clientRequestId;
+        if (!id) return;
+        const d = draft.clientRequestId === id ? draft : unsent.find(function (x) { return x.clientRequestId === id; });
+        if (!d || !d.failedAs || d.sending || d.placed) return;
+        if (JSON.stringify(orderBody(d)) !== d.failedAs) {
+            d.placed = true; // keep the draft: it holds changes the kitchen does not have
+            toast(placedText(d), 'warning', 8000);
+        } else {
+            toast('Order for ' + tableLabel(d.tableId) + ' was sent', 'success', 5000);
+            if (d !== draft) unsent.splice(unsent.indexOf(d), 1);
+            else {
+                draft = newDraft(null);
+                if (route().name === 'builder') go('table/' + d.tableId);
+            }
+        }
+        refresh();
     }
     const REMOVED_MSG = 'Menu updated: unavailable items were removed from your draft';
     function draftTotal() {
@@ -104,11 +150,15 @@
     }
 
     function unsentHtml() {
-        return unsent.map(function (d, i) {
-            return '<div class="alert alert-warning d-flex align-items-center gap-2 my-2">' +
-                '<span class="flex-grow-1">Order for ' + esc(tableLabel(d.tableId)) + ' was not sent</span>' +
-                '<button class="btn btn-warning" data-act="open-unsent" data-i="' + i + '">Open</button>' +
-                '<button class="btn btn-outline-secondary" data-act="discard-unsent" data-i="' + i + '">Discard</button></div>';
+        const warning = function (text, buttons) {
+            return '<div class="alert alert-warning d-flex align-items-center gap-2 my-2"><span class="flex-grow-1">' + esc(text) + '</span>' + buttons + '</div>';
+        };
+        const current = draft.placed && route().name === 'builder' ? warning(placedText(draft), '') : '';
+        return current + unsent.map(function (d) {
+            const req = ' data-req="' + esc(d.clientRequestId) + '"';
+            return warning(d.placed ? placedText(d) : 'Order for ' + tableLabel(d.tableId) + ' was not sent',
+                '<button class="btn btn-warning" data-act="open-unsent"' + req + '>Open</button>' +
+                '<button class="btn btn-outline-secondary" data-act="discard-unsent"' + req + '>Discard</button>');
         }).join('');
     }
 
@@ -121,7 +171,12 @@
             return;
         }
         const r = route();
-        if (r.name !== 'tables' && !tableById(r.id)) { go(''); return; }
+        if (r.name !== 'tables' && !tableById(r.id)) {
+            // Another table's draft must not be lost on the way out of a builder for a table that does not exist.
+            if (r.name === 'builder' && draft.tableId !== r.id) { setAside(); draft = newDraft(null); }
+            go('');
+            return;
+        }
         if (r.name === 'builder') renderBuilder(r.id);
         else if (r.name === 'table') renderTable(r.id);
         else renderTables();
@@ -180,7 +235,7 @@
     }
 
     function renderBuilder(id) {
-        if (draft.tableId !== id) draft = newDraft(id);
+        switchDraft(id);
         const t = tableById(id);
         const avail = menu.filter(function (m) { return m.isAvailable; });
         const cats = [];
@@ -275,16 +330,13 @@
         const sent = draft;
         if (sent.sending || !sent.lines.length) return;
         sent.sending = true; render();
-        const body = {
-            tableId: sent.tableId,
-            note: sent.note.trim() || null,
-            clientRequestId: sent.clientRequestId,
-            lines: sent.lines.map(function (l) { return { menuItemId: l.menuItemId, quantity: l.quantity, note: (l.note || '').trim() || null }; })
-        };
+        const body = orderBody(sent);
         // If the waiter has left or started another order, `draft` is no longer `sent` and must be left alone.
         try {
             const o = await T.api.post('/api/orders', body);
             sent.sending = false;
+            sent.failedAs = null;
+            sent.placed = false;
             if (o) receiveOrder(o);
             if (draft === sent) {
                 draft = newDraft(null);
@@ -297,8 +349,14 @@
             }
         } catch (e) {
             sent.sending = false;
+            sent.failedAs = JSON.stringify(body);
             const reason = e.message || 'Could not send order';
-            if (draft === sent) {
+            // The live event can arrive before the request fails.
+            const placed = Array.from(orders.values()).find(function (o) { return o.clientRequestId === sent.clientRequestId; });
+            if (placed) {
+                if (draft !== sent) unsent.push(sent);
+                settlePlaced(placed);
+            } else if (draft === sent) {
                 toast(reason, 'danger', 5000);
                 if (pruneDraft()) toast(REMOVED_MSG, 'warning', 4000);
                 render();
@@ -310,13 +368,14 @@
         }
     }
 
-    function openUnsent(index) {
-        const d = unsent[index];
+    function findUnsent(requestId) { return unsent.find(function (d) { return d.clientRequestId === requestId; }); }
+
+    function openUnsent(requestId) {
+        const d = findUnsent(requestId);
         if (!d) return;
         if (!tableById(d.tableId)) { toast('That table no longer exists', 'warning', 4000); return; }
-        unsent.splice(index, 1);
-        // Keep the draft on screen too, if there is one.
-        if (draft.lines.length && !draft.sending) unsent.push(draft);
+        unsent.splice(unsent.indexOf(d), 1);
+        setAside();
         go('table/' + d.tableId + '/new');
         draft = d;
         sheetOpen = true;
@@ -324,9 +383,9 @@
         render();
     }
 
-    function discardUnsent(index) {
-        const d = unsent[index];
-        if (!d || !confirm('Discard the unsent order for ' + tableLabel(d.tableId) + '?')) return;
+    function discardUnsent(requestId) {
+        const d = findUnsent(requestId);
+        if (!d || !confirm('Discard the unsent ' + (d.placed ? 'changes' : 'order') + ' for ' + tableLabel(d.tableId) + '?')) return;
         unsent.splice(unsent.indexOf(d), 1);
         render();
     }
@@ -343,7 +402,7 @@
             case 'reload': location.reload(); break;
             case 'open-table': go('table/' + id); break;
             case 'home': go(''); break;
-            case 'new-order': draft = newDraft(r.id); sheetOpen = false; go('table/' + r.id + '/new'); break;
+            case 'new-order': setAside(); draft = newDraft(r.id); sheetOpen = false; go('table/' + r.id + '/new'); break;
             case 'serve': setStatus(id, 'Served'); break;
             case 'cancel': if (confirm('Cancel this order?')) setStatus(id, 'Cancelled'); break;
             case 'builder-back':
@@ -376,8 +435,8 @@
             }
             case 'toggle-sheet': sheetOpen = !sheetOpen; renderKeepScroll(); break;
             case 'send': send(); break;
-            case 'open-unsent': openUnsent(i); break;
-            case 'discard-unsent': discardUnsent(i); break;
+            case 'open-unsent': openUnsent(b.dataset.req); break;
+            case 'discard-unsent': discardUnsent(b.dataset.req); break;
         }
     });
 
@@ -430,9 +489,11 @@
     function receiveOrder(o) {
         reloadEvents.forEach(function (since) { since.orders.push(o); });
         const prev = orders.get(o.id);
-        if (isOlder(o, prev)) return;
-        announceReady(prev, o);
-        orders.set(o.id, o);
+        if (!isOlder(o, prev)) {
+            announceReady(prev, o);
+            orders.set(o.id, o);
+        }
+        settlePlaced(o);
     }
 
     function onOrder(o) {
@@ -469,6 +530,7 @@
             since.orders.forEach(function (o) { if (!isOlder(o, next.get(o.id))) next.set(o.id, o); });
             if (loaded) next.forEach(function (o) { announceReady(orders.get(o.id), o); });
             orders = next;
+            orders.forEach(settlePlaced);
             if (pruneDraft()) toast(REMOVED_MSG, 'warning', 4000);
             loaded = true; loadError = null;
         } catch (e) {

@@ -89,6 +89,24 @@ public class OrderStatusTests : IDisposable
     }
 
     [Fact]
+    public async Task UpdateStatus_ServerClockSteppedBack_UpdatedAtStillAdvances()
+    {
+        var order = AddOrder();
+        // As if the order was last changed before the server clock was set back an hour.
+        var previous = DateTime.UtcNow.AddHours(1);
+        order.UpdatedAt = previous;
+        _db.Context.SaveChanges();
+
+        var result = await _controller.UpdateStatus(order.Id, new UpdateOrderStatusRequest(OrderStatus.InProgress));
+
+        // The screens compare UpdatedAt in whole milliseconds, so it must advance at that precision.
+        static long Milliseconds(DateTime t) => t.Ticks / TimeSpan.TicksPerMillisecond;
+        Assert.True(Milliseconds(result.ValueOrFail().UpdatedAt) > Milliseconds(previous));
+        using var ctx = _db.NewContext();
+        Assert.True(Milliseconds(ctx.Orders.Single().UpdatedAt) > Milliseconds(previous));
+    }
+
+    [Fact]
     public async Task UpdateStatus_ReturnedOrderStillContainsLines()
     {
         var order = AddOrder();

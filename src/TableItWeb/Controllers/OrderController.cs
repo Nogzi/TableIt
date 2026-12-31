@@ -144,7 +144,11 @@ public class OrderController : ControllerBase
             return Conflict($"Cannot change an order from {order.Status} to {request.Status}.");
 
         order.Status = request.Status;
-        order.UpdatedAt = DateTime.UtcNow;
+        // The screens ignore a copy of an order that is older than the one they hold, so UpdatedAt must advance even
+        // if the server clock has stepped back. They compare in milliseconds, hence a whole one.
+        var now = DateTime.UtcNow;
+        var earliest = order.UpdatedAt.AddMilliseconds(1);
+        order.UpdatedAt = now > earliest ? now : earliest;
         await _db.SaveChangesAsync();
         await transaction.CommitAsync();
         await _hub.Clients.All.SendAsync("OrderUpdated", order);
