@@ -14,7 +14,10 @@
     const flashing = new Set();
     let soundOn = false;
     let audioCtx = null;
-    let wasReconnecting = false;
+    let loaded = false;
+    let reloadSeq = 0;
+    let appliedSeq = 0;
+    const reloadEvents = new Set(); // one list per reload in flight: the orders received while it waits
 
     const $ = function (id) { return document.getElementById(id); };
 
@@ -161,9 +164,14 @@
         buttons.forEach(function (b) { b.disabled = true; });
         try {
             const updated = await TableIt.api.patch('/api/orders/' + id + '/status', { status: status });
-            if (updated) { orders.set(updated.id, updated); render(); }
+            if (updated) { receive(updated); render(); }
         } catch (e) {
             showError('Could not update order #' + id + ': ' + (e.message || e));
+            // The order may have changed under us (409), so show its real status.
+            try {
+                receive(await TableIt.api.get('/api/orders/' + id));
+                render();
+            } catch (_) { /* the next reload catches up */ }
             buttons.forEach(function (b) { b.disabled = false; });
         }
     }
@@ -203,30 +211,61 @@
     });
 
     // ---------- data ----------
+    // Keeps whichever copy of an order is newest, so a slow response cannot overwrite a later change.
+    function keepNewest(map, o) {
+        const current = map.get(o.id);
+        if (!current || Date.parse(o.updatedAt) >= Date.parse(current.updatedAt)) map.set(o.id, o);
+    }
+
+    function receive(o) {
+        reloadEvents.forEach(function (events) { events.push(o); });
+        keepNewest(orders, o);
+    }
+
+    function announce(list) {
+        if (!list.length) return;
+        list.forEach(function (o) { flashing.add(o.id); });
+        setTimeout(function () {
+            list.forEach(function (o) { flashing.delete(o.id); });
+            render();
+        }, 4500);
+        if (soundOn) chime();
+    }
+
     async function load() {
+        const seq = ++reloadSeq;
+        const events = [];
+        reloadEvents.add(events);
         try {
             const list = await TableIt.api.get('/api/orders');
+            if (seq < appliedSeq) return; // a later reload has already been applied
+            appliedSeq = seq;
+            const next = new Map((list || []).map(function (o) { return [o.id, o]; }));
+            events.forEach(function (o) { keepNewest(next, o); });
+            // A reload can see a new order before (or instead of) its live event.
+            if (loaded) {
+                announce(Array.from(next.values()).filter(function (o) { return o.status === 'New' && !orders.has(o.id); }));
+            }
             orders.clear();
-            (list || []).forEach(function (o) { orders.set(o.id, o); });
+            next.forEach(function (o) { orders.set(o.id, o); });
+            loaded = true;
             render();
         } catch (e) {
             showError('Could not load orders: ' + (e.message || e));
+        } finally {
+            reloadEvents.delete(events);
         }
     }
 
     function onCreated(o) {
         const isNew = !orders.has(o.id);
-        orders.set(o.id, o);
-        if (isNew && o.status === 'New') {
-            flashing.add(o.id);
-            setTimeout(function () { flashing.delete(o.id); render(); }, 4500);
-            if (soundOn) chime();
-        }
+        receive(o);
+        if (isNew && o.status === 'New') announce([o]);
         render();
     }
 
     function onUpdated(o) {
-        orders.set(o.id, o);
+        receive(o);
         render();
     }
 
@@ -234,8 +273,8 @@
         const dot = $('k-dot');
         dot.className = 'k-dot ' + state;
         $('k-conn-text').textContent = state === 'connected' ? 'Live' : state === 'reconnecting' ? 'Reconnecting...' : 'Offline';
-        if (state === 'connected' && wasReconnecting) load();
-        wasReconnecting = state !== 'connected';
+        // Events sent before this connection (including the very first one) were missed.
+        if (state === 'connected') load();
     }
 
     // ---------- init ----------
@@ -248,5 +287,9 @@
     setInterval(tickClock, 1000);
     setInterval(tickElapsed, 30000);
     load();
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') load();
+    });
+    setInterval(load, 10 * 60 * 1000);
     TableIt.connectHub({ OrderCreated: onCreated, OrderUpdated: onUpdated, onStatus: onStatus });
 })();

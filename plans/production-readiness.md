@@ -218,7 +218,7 @@ After a wave is merged, run the full build and test suite on `main` before start
 - Verify: `dotnet build TableIt.sln -c Release -warnaserror && dotnet test TableIt.sln && dotnet tool restore && dotnet ef migrations has-pending-model-changes --project src/TableItWeb`
 
 ### T22: Fix known order-handling bugs (must-have)
-- [ ] Not done
+- [x] Done
 - Agent: implementer
 - Depends on: none
 - Files:
@@ -409,6 +409,7 @@ After a wave is merged, run the full build and test suite on `main` before start
   - Controller unit tests that construct controllers directly do not need auth changes.
   - Add matrix tests: anonymous gets 401 on `/api/*` and on the hub negotiate, a page request redirects to Login, and the wrong role gets 403.
   - **Close live connections of signed-out users.** The hub registers each connection with `HubSessionMonitor`, a background service. Once a minute it compares the security stamp in each connection's claims, and the user's `IsActive`, with the database, and aborts connections that no longer match. A valid user, for example after changing their own password, simply reconnects with their new cookie. Expose a testable `RunOnceAsync()`.
+  - Update the URL in `MenuForm_InputLimit_MatchesTheServerLimit` (tests/TableItWeb.Tests/Controllers/ValidationTests.cs) when the menu page moves to `/Manager/Menu`.
   - Do not touch Program.cs.
 - Done when: nothing except Account, Error, `/healthz` (added later) and static files is reachable anonymously. The monitor closes the open connection of a deactivated user and leaves an active user's alone. The matrix tests pass, and the full suite is green.
 - Verify: `dotnet test TableIt.sln`
@@ -508,6 +509,7 @@ After a wave is merged, run the full build and test suite on `main` before start
     - `FloorAlertService.Raise(order, kind, message)` and `Acknowledge(id, user)` write events too. A denial raises a ChangeDenied alert ("Kitchen denied the change to table {n}: {reason}").
   - **SignalR events:** `OrderUpdated` after an applied change or approval; `ChangeRequested` and `ChangeRequestResolved` (approved, denied or withdrawn); `FloorAlertRaised` and `FloorAlertCleared`.
   - **Reloads.** Add floor alerts to the `staff.js` reload from T22. Pending changes come with the orders. A phone that was asleep when an alert was raised must show it when it wakes.
+  - **Unsent drafts.** T22's `sameContent` in `staff.js` compares a failed draft with the live order. Once Floor staff can change orders, that comparison must not raise a false warning because someone changed the order in the meantime.
   - **`staff.js`:**
     - A "Change order" action on New and In progress orders that reuses the order builder, prefilled with the current lines. Sold-out and off-the-menu items are greyed out for new additions.
     - The "sent for approval" message.
